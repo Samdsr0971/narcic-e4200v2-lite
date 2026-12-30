@@ -1,0 +1,3 @@
+config narcic_lite 'main'
+	option engine 'wireguard'
+	option enabled '0'

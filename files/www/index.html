@@ -1,0 +1,151 @@
+<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Narcic Gateway</title>
+<style>
+*{box-sizing:border-box;font-family:system-ui,Tahoma,sans-serif}
+body{margin:0;background:#f4f7fb;color:#0a192f}
+.wrap{max-width:560px;margin:auto;padding:16px}
+h1{font-size:22px;margin:8px 0}.sub{color:#64748b;font-size:13px}
+.card{background:#fff;border-radius:24px;padding:18px;margin:14px 0;box-shadow:0 4px 18px #0a192f14;text-align:center}
+.shield{width:110px;height:110px;margin:auto;border-radius:50%;background:#94a3b8;color:#fff;font-size:52px;line-height:110px;transition:.3s}
+.shield.on{background:#22c55e;box-shadow:0 0 0 10px #22c55e22}
+#status{font-weight:700;margin-top:10px}#exit{color:#475569;margin-top:4px;min-height:1.2em}
+button{border:0;border-radius:999px;padding:12px 22px;font-size:15px;cursor:pointer;transition:.15s}
+button:active{transform:scale(.96)}
+.primary{background:#0052cc;color:#fff}.danger{background:#fee2e2;color:#dc2626}.ghost{background:#e2e8f0;color:#0a192f}
+.row{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:14px}
+#msg{color:#0052cc;min-height:1.3em;margin-top:10px;font-size:14px}
+.eng{background:#fff;border:2px solid transparent;border-radius:20px;padding:14px;margin:10px 0;box-shadow:0 2px 10px #0a192f10;cursor:pointer;text-align:right}
+.eng.sel{border-color:#0052cc}
+.eng b{font-size:16px}.eng .d{color:#64748b;font-size:13px;margin:3px 0}
+.pill{display:inline-block;background:#e0e7ff;color:#3730a3;border-radius:999px;padding:2px 10px;font-size:12px}
+textarea,input,select{width:100%;border:1px solid #cbd5e1;border-radius:14px;padding:10px;margin:6px 0;font-size:14px}
+textarea{direction:ltr}
+pre{direction:ltr;text-align:left;white-space:pre-wrap;background:#0f172a;color:#e2e8f0;border-radius:16px;padding:12px;font-size:12px;display:none;max-height:300px;overflow:auto}
+.scrim{position:fixed;inset:0;background:#0a192f66;backdrop-filter:blur(3px);display:none}
+.sheet{position:fixed;left:0;right:0;bottom:0;background:#fff;border-radius:28px 28px 0 0;padding:14px 18px 26px;max-width:560px;margin:auto;transform:translateY(105%);transition:.3s;max-height:88vh;overflow:auto}
+.sheet.open{transform:none}
+.handle{width:44px;height:5px;border-radius:99px;background:#cbd5e1;margin:0 auto 12px}
+.note{color:#64748b;font-size:12px;text-align:center;margin:14px}
+</style></head><body><div class="wrap">
+<h1>Narcic Gateway</h1><div class="sub">نسخه سبک E4200 — فقط Narcic</div>
+<div class="card">
+<div class="shield" id="shield">🛡</div>
+<div id="status">…</div><div id="exit"></div>
+<div class="row">
+<button class="primary" onclick="act('connect')">اتصال</button>
+<button class="danger" onclick="act('disconnect')">قطع</button>
+<button class="ghost" onclick="act('test-exit')">تست خروجی واقعی</button>
+</div><div id="msg"></div>
+<div class="sub" id="sys"></div>
+</div>
+<div id="engines"></div>
+<div class="eng" style="cursor:default"><b>دانگل USB</b> <span class="pill" id="dongle-pill">…</span>
+<div class="d" id="dongle-info">در حال بررسی دانگل…</div>
+<input id="dongle-apn" placeholder="APN دانگل سیم‌کارتی (اگر لازم است)" style="direction:ltr;text-align:left">
+<button class="primary" onclick="dongleWan()">دانگل منبع اینترنت شود</button>
+<div class="d">اینترنت دانگل از وای‌فای داخلی و پورت‌های LAN پخش می‌شود؛ همه در یک شبکه‌اند.</div></div>
+<div class="eng" style="cursor:default"><b>فلش USB</b> <span class="pill" id="flash-pill">…</span>
+<div class="d" id="flash-info">در حال بررسی فلش…</div>
+<div class="row"><button class="ghost" onclick="flashExtroot()">حافظه اضافه (extroot)</button>
+<button class="primary" onclick="flashUpdate()">نصب/آپدیت از فلش</button></div>
+<div class="d">نصب از فلش: فایل sysupgrade با پسوند .bin روی فلش باشد؛ checksum قبل از نصب چک می‌شود. بدون فلش دستگاه عادی بالا می‌آید.</div></div>
+<div class="row">
+<button class="ghost" onclick="openSheet('settings')">تنظیمات</button>
+<button class="ghost" onclick="showLog()">لاگ</button>
+</div>
+<pre id="log"></pre>
+<div class="note">Aether و Psiphon و Firefox روی این سخت‌افزار اجرا نمی‌شوند و در این نسخه نیستند.</div>
+</div>
+
+<div class="scrim" id="scrim" onclick="closeSheets()"></div>
+
+<div class="sheet" id="sheet-engine"><div class="handle"></div>
+<h3 id="se-title"></h3><div class="sub" id="se-desc"></div>
+<textarea id="se-config" rows="6"></textarea>
+<div class="row"><button class="primary" onclick="saveConfig()">ذخیره کانفیگ</button>
+<button class="ghost" onclick="closeSheets()">بستن</button></div>
+</div>
+
+<div class="sheet" id="sheet-settings"><div class="handle"></div>
+<h3>تنظیمات</h3>
+<label>رمز پنل و دستگاه</label><input id="set-pass" type="password" placeholder="حداقل ۶ حرف">
+<button class="primary" onclick="setPass()">ذخیره رمز</button>
+<label>نام وای‌فای</label><input id="wifi-ssid">
+<label>رمز وای‌فای</label><input id="wifi-key" type="password">
+<button class="primary" onclick="setWifi()">ذخیره وای‌فای</button>
+<label>اینترنت ورودی</label>
+<select id="wan-proto"><option value="dhcp">خودکار (DHCP)</option><option value="pppoe">PPPoE</option></select>
+<input id="wan-user" placeholder="نام کاربری PPPoE"><input id="wan-pass" type="password" placeholder="رمز PPPoE">
+<button class="primary" onclick="setWan()">ذخیره اینترنت</button>
+<div class="row"><button class="danger" onclick="act('reboot')">ری‌استارت دستگاه</button>
+<button class="ghost" onclick="closeSheets()">بستن</button></div>
+</div>
+
+<div class="sheet" id="sheet-login"><div class="handle"></div>
+<h3>ورود</h3><input id="login-pass" type="password" placeholder="رمز پنل">
+<button class="primary" onclick="login()">ورود</button>
+</div>
+
+<script>
+var ENGINES=[
+{id:'wireguard',name:'WireGuard',desc:'Windscribe / NordVPN با کانفیگ WireGuard',config:true,ph:'[Interface] ... [Peer]'},
+{id:'xray',name:'Xray',desc:'VLESS / VMess / Trojan / Shadowsocks / Hysteria2',config:true,ph:'vless:// ... یا JSON کامل'},
+{id:'tor',name:'Tor',desc:'بدون کانفیگ — فقط TCP',config:false},
+{id:'openvpn',name:'OpenVPN',desc:'فایل .ovpn',config:true,ph:'محتوای فایل .ovpn'}];
+var selected='wireguard',sheetEngine=null;
+function $(i){return document.getElementById(i)}
+function flag(cc){if(!cc||cc.length!==2)return'';return String.fromCodePoint.apply(null,cc.toUpperCase().split('').map(function(c){return 0x1F1E6+c.charCodeAt(0)-65}))}
+function api(action,engine,body){
+ return fetch('/cgi-bin/narcic?action='+action+(engine?'&engine='+engine:''),{method:'POST',body:body||''})
+ .then(function(r){return r.json()}).catch(function(e){return{ok:false,error:'ارتباط با دستگاه قطع شد'}})}
+function msg(t){$('msg').textContent=t}
+function renderEngines(st){
+ $('engines').innerHTML=ENGINES.map(function(e){
+  var have=e.id==='tor'||(st&&st['have_'+e.id]);
+  return '<div class="eng'+(selected===e.id?' sel':'')+'" onclick="pick(\''+e.id+'\')"><b>'+e.name+'</b> '+
+  '<span class="pill">'+(e.config?(have?'کانفیگ ذخیره شده':'کانفیگ ندارد'):'آماده')+'</span>'+
+  '<div class="d">'+e.desc+'</div>'+
+  (e.config?'<button class="ghost" onclick="event.stopPropagation();openEngine(\''+e.id+'\')">کانفیگ ⚙</button>':'')+'</div>'}).join('')}
+function refresh(){return api('status').then(function(s){
+ if(s.need_login){openSheet('login');return}
+ selected=s.engine||selected;
+ $('shield').className='shield'+(s.running?' on':'');
+ $('status').textContent=s.running?('متصل — '+s.engine):(s.enabled==='1'?'در حال اتصال…':'قطع است');
+ $('exit').textContent=s.exit_ip?(flag(s.exit_cc)+' '+s.exit_country+' / '+s.exit_city+' — '+s.exit_ip):'';
+ $('sys').textContent='رم آزاد: '+s.mem_free_mb+' مگ';
+ if(s.ssid&&!$('wifi-ssid').value)$('wifi-ssid').value=s.ssid;
+ if(s.need_password){msg('اول رمز پنل را در تنظیمات بگذار');openSheet('settings')}
+ renderEngines(s);dongleRefresh();flashRefresh()})}
+function dongleRefresh(){api('dongle').then(function(d){if(!d.ok)return;
+ $('dongle-pill').textContent=d.present?'وصل است':'وصل نیست';
+ $('dongle-info').textContent=(d.devices||'دانگلی دیده نمی‌شود')+(d.net?' | شبکه: '+d.net:'')+(d.storage?' | حافظه: '+d.storage:'')+(d.wan?' | اینترنت فعلی: '+d.wan:'');
+ if(d.apn&&!$('dongle-apn').value)$('dongle-apn').value=d.apn})}
+function dongleWan(){msg('در حال تنظیم دانگل به‌عنوان اینترنت…');
+ api('dongle-wan',null,$('dongle-apn').value.trim()).then(function(r){msg(r.ok?r.msg:('خطا: '+r.error));setTimeout(refresh,3000)})}
+function flashRefresh(){api('usb-flash').then(function(d){if(!d.ok)return;
+ $('flash-pill').textContent=d.present?'وصل است':'وصل نیست';
+ $('flash-info').textContent=d.info||'فلشی دیده نمی‌شود'})}
+function flashExtroot(){if(!confirm('فلش به‌عنوان حافظه اضافه دستگاه تنظیم شود؟ دستگاه ری‌استارت می‌شود.'))return;
+ msg('در حال تنظیم حافظه اضافه…');api('usb-extroot').then(function(r){msg(r.ok?r.msg:('خطا: '+r.error))})}
+function flashUpdate(){if(!confirm('فایل روی فلش نصب شود؟ دستگاه ری‌استارت می‌شود.'))return;
+ msg('در حال چک checksum و نصب از فلش…');api('usb-update').then(function(r){msg(r.ok?r.msg:('خطا: '+r.error))})}
+function pick(id){selected=id;refresh()}
+function act(a){msg(a==='connect'?'در حال اتصال…':'در حال انجام…');
+ api(a,a==='connect'?selected:null).then(function(r){
+  msg(r.ok?(r.ip?(flag(r.cc)+' '+r.country+' / '+r.city+' — '+r.ip):(r.msg||'انجام شد')):('خطا: '+(r.error||'')));
+  refresh()})}
+function openSheet(n){$('scrim').style.display='block';$('sheet-'+n).classList.add('open')}
+function closeSheets(){$('scrim').style.display='none';document.querySelectorAll('.sheet').forEach(function(s){s.classList.remove('open')})}
+function openEngine(id){sheetEngine=ENGINES.find(function(e){return e.id===id});
+ $('se-title').textContent=sheetEngine.name;$('se-desc').textContent=sheetEngine.desc;
+ $('se-config').placeholder=sheetEngine.ph;$('se-config').value='';openSheet('engine')}
+function saveConfig(){var v=$('se-config').value.trim();if(!v){msg('کانفیگ خالی است');return}
+ api('save',sheetEngine.id,v).then(function(r){msg(r.ok?'ذخیره شد':('خطا: '+r.error));closeSheets();refresh()})}
+function setPass(){api('setpass',null,$('set-pass').value).then(function(r){msg(r.ok?'رمز ذخیره شد':('خطا: '+r.error));if(r.ok)closeSheets();refresh()})}
+function setWifi(){api('wifi',null,$('wifi-ssid').value+'\n'+$('wifi-key').value).then(function(r){msg(r.ok?r.msg:('خطا: '+r.error))})}
+function setWan(){api('wan',null,$('wan-proto').value+'\n'+$('wan-user').value+'\n'+$('wan-pass').value).then(function(r){msg(r.ok?r.msg:('خطا: '+r.error))})}
+function login(){api('login',null,$('login-pass').value).then(function(r){if(r.ok){closeSheets();refresh()}else msg('خطا: '+r.error)})}
+function showLog(){fetch('/cgi-bin/narcic?action=log',{method:'POST'}).then(function(r){return r.text()}).then(function(t){$('log').textContent=t;$('log').style.display='block'})}
+refresh();setInterval(refresh,5000);
+</script></body></html>

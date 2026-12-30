@@ -1,0 +1,460 @@
+#!/bin/sh
+# Narcic Lite backend for E4200 V2 (kirkwood, 128MB RAM)
+# Real engines only: WireGuard, Xray, Tor, OpenVPN.
+CONFDIR=/etc/narcic-lite
+RUNDIR=/var/run/narcic-lite
+LOG=/var/log/narcic-lite.log
+UPLOAD=/tmp/narcic-lite-upload
+mkdir -p "$CONFDIR" "$RUNDIR" /var/log
+chmod 700 "$CONFDIR" 2>/dev/null
+
+log_msg() {
+	echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"
+	# cap log at ~64KB
+	sz=$(wc -c < "$LOG" 2>/dev/null || echo 0)
+	if [ "$sz" -gt 65536 ]; then tail -c 32768 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"; fi
+}
+
+json_escape() {
+	printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\n' ' '
+}
+
+out_ok()  { printf '{"ok":true,"msg":"%s"}\n' "$(json_escape "$1")"; }
+out_err() { printf '{"ok":false,"error":"%s"}\n' "$(json_escape "$1")"; log_msg "ERROR: $1"; }
+
+uci_get() { uci -q get "narcic_lite.main.$1" 2>/dev/null; }
+uci_set() { uci -q set "narcic_lite.main.$1=$2"; uci -q commit narcic_lite; }
+
+wan_dev() { ip route show default 2>/dev/null | awk '/^default/{print $5; exit}'; }
+lan_dev() {
+	d=$(uci -q get network.lan.device 2>/dev/null)
+	[ -n "$d" ] && echo "$d" || echo br-lan
+}
+
+pid_alive() { [ -f "$1" ] && kill -0 "$(cat "$1" 2>/dev/null)" 2>/dev/null; }
+
+engine_running() {
+	case "$1" in
+		wireguard) ip link show narcicwg >/dev/null 2>&1 ;;
+		xray) pid_alive "$RUNDIR/xray.pid" ;;
+		tor) pid_alive "$RUNDIR/tor.pid" ;;
+		openvpn) pid_alive "$RUNDIR/openvpn.pid" && ip link show tun-narcic >/dev/null 2>&1 ;;
+		*) return 1 ;;
+	esac
+}
+
+# ---------- firewall / routing ----------
+fw_zone_ensure() { # $1 = device or network name, $2 = type(device|network)
+	uci -q delete firewall.narcic 2>/dev/null
+	uci -q delete firewall.narcic_fwd 2>/dev/null
+	uci set firewall.narcic=zone
+	uci set firewall.narcic.name=narcic
+	uci set firewall.narcic.input=REJECT
+	uci set firewall.narcic.output=ACCEPT
+	uci set firewall.narcic.forward=REJECT
+	uci set firewall.narcic.masq=1
+	uci set firewall.narcic.mtu_fix=1
+	if [ "$2" = device ]; then uci set firewall.narcic.device="$1"; else uci set firewall.narcic.network="$1"; fi
+	uci set firewall.narcic_fwd=forwarding
+	uci set firewall.narcic_fwd.src=lan
+	uci set firewall.narcic_fwd.dest=narcic
+	uci commit firewall
+	/etc/init.d/firewall reload >/dev/null 2>&1
+}
+
+nft_clear() {
+	nft delete table inet narcic_lite 2>/dev/null
+	ip rule del fwmark 1 table 100 2>/dev/null
+	ip route flush table 100 2>/dev/null
+}
+
+# leak guard: LAN must not forward straight out WAN or via IPv6 while engine on
+nft_leakguard() {
+	wan=$(wan_dev); lan=$(lan_dev)
+	nft -f - <<EOF
+table inet narcic_lite {
+	chain forward {
+		type filter hook forward priority -10; policy accept;
+		iifname "$lan" meta nfproto ipv6 drop
+		${wan:+iifname "$lan" oifname "$wan" drop}
+	}
+}
+EOF
+}
+
+nft_xray() {
+	lan=$(lan_dev); wan=$(wan_dev)
+	ip rule del fwmark 1 table 100 2>/dev/null
+	ip rule add fwmark 1 table 100
+	ip route replace local 0.0.0.0/0 dev lo table 100
+	nft -f - <<EOF
+table inet narcic_lite {
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+		iifname "$lan" udp dport 53 redirect to :5353
+		iifname "$lan" tcp dport 53 redirect to :5354
+	}
+	chain mangle {
+		type filter hook prerouting priority mangle; policy accept;
+		iifname "$lan" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4 } return
+		iifname "$lan" meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:12345 meta mark set 1
+	}
+	chain forward {
+		type filter hook forward priority -10; policy accept;
+		iifname "$lan" meta nfproto ipv6 drop
+		${wan:+iifname "$lan" oifname "$wan" drop}
+	}
+}
+EOF
+}
+
+nft_tor() {
+	lan=$(lan_dev); wan=$(wan_dev)
+	nft -f - <<EOF
+table inet narcic_lite {
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+		iifname "$lan" udp dport 53 redirect to :5353
+		iifname "$lan" tcp dport 53 drop
+		iifname "$lan" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4 } return
+		iifname "$lan" tcp redirect to :9040
+	}
+	chain forward {
+		type filter hook forward priority -10; policy accept;
+		iifname "$lan" meta nfproto ipv6 drop
+		iifname "$lan" meta l4proto udp drop
+		${wan:+iifname "$lan" oifname "$wan" drop}
+	}
+}
+EOF
+}
+
+stop_all() {
+	nft_clear
+	ifdown narcicwg >/dev/null 2>&1
+	for e in xray tor openvpn; do
+		if pid_alive "$RUNDIR/$e.pid"; then kill "$(cat "$RUNDIR/$e.pid")" 2>/dev/null; fi
+		rm -f "$RUNDIR/$e.pid"
+	done
+	sleep 1
+	pkill -f narcic-lite-xray.json 2>/dev/null; pkill -f narcic-lite-torrc 2>/dev/null; pkill -f "openvpn --config $CONFDIR" 2>/dev/null
+	rm -f "$RUNDIR/exit.txt"
+}
+
+# ---------- WireGuard (Windscribe / NordVPN / any wg-quick config) ----------
+wg_field() { grep -i "^[[:space:]]*$1[[:space:]]*=" "$CONFDIR/wireguard.conf" 2>/dev/null | head -1 | cut -d= -f2- | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
+
+connect_wireguard() {
+	[ -s "$CONFDIR/wireguard.conf" ] || { out_err "کانفیگ WireGuard ذخیره نشده"; return 1; }
+	priv=$(wg_field PrivateKey); addr=$(wg_field Address); dns=$(wg_field DNS)
+	pub=$(wg_field PublicKey); psk=$(wg_field PresharedKey)
+	endpoint=$(wg_field Endpoint); allowed=$(wg_field AllowedIPs)
+	[ -n "$priv" ] && [ -n "$pub" ] && [ -n "$endpoint" ] || { out_err "کانفیگ WireGuard ناقص است (PrivateKey/PublicKey/Endpoint)"; return 1; }
+	[ -n "$addr" ] || addr="10.0.0.2/32"
+	[ -n "$allowed" ] || allowed="0.0.0.0/0"
+	ehost=${endpoint%:*}; eport=${endpoint##*:}
+	uci -q delete network.narcicwg 2>/dev/null
+	uci -q delete network.narcicwg_peer 2>/dev/null
+	uci set network.narcicwg=interface
+	uci set network.narcicwg.proto=wireguard
+	uci set network.narcicwg.private_key="$priv"
+	uci add_list network.narcicwg.addresses="$addr"
+	[ -n "$dns" ] && uci add_list network.narcicwg.dns="$(echo "$dns" | cut -d, -f1 | tr -d ' ')"
+	uci set network.narcicwg_peer=wireguard_narcicwg
+	uci set network.narcicwg_peer.public_key="$pub"
+	[ -n "$psk" ] && uci set network.narcicwg_peer.preshared_key="$psk"
+	uci set network.narcicwg_peer.endpoint_host="$ehost"
+	uci set network.narcicwg_peer.endpoint_port="$eport"
+	uci set network.narcicwg_peer.route_allowed_ips=1
+	uci set network.narcicwg_peer.persistent_keepalive=25
+	oldifs=$IFS; IFS=,
+	for a in $allowed; do uci add_list network.narcicwg_peer.allowed_ips="$(echo "$a" | tr -d ' ')"; done
+	IFS=$oldifs
+	uci commit network
+	fw_zone_ensure narcicwg network
+	nft_leakguard
+	ifup narcicwg >/dev/null 2>&1
+	i=0
+	while [ $i -lt 20 ]; do
+		hs=$(wg show narcicwg latest-handshakes 2>/dev/null | awk '{print $2}')
+		[ -n "$hs" ] && [ "$hs" != "0" ] && { log_msg "WireGuard handshake OK"; return 0; }
+		sleep 1; i=$((i+1))
+	done
+	out_err "WireGuard handshake انجام نشد؛ کانفیگ یا سرور را چک کن"
+	return 1
+}
+
+# ---------- OpenVPN ----------
+connect_openvpn() {
+	[ -s "$CONFDIR/openvpn.ovpn" ] || { out_err "کانفیگ OpenVPN ذخیره نشده"; return 1; }
+	fw_zone_ensure tun-narcic device
+	nft_leakguard
+	openvpn --config "$CONFDIR/openvpn.ovpn" --dev tun-narcic --dev-type tun \
+		--redirect-gateway def1 --script-security 1 \
+		--daemon narcic-lite-openvpn --writepid "$RUNDIR/openvpn.pid" \
+		--log "$RUNDIR/openvpn.log" 2>>"$LOG"
+	i=0
+	while [ $i -lt 30 ]; do
+		if ip link show tun-narcic >/dev/null 2>&1 && grep -q "Initialization Sequence Completed" "$RUNDIR/openvpn.log" 2>/dev/null; then
+			log_msg "OpenVPN connected"; return 0
+		fi
+		pid_alive "$RUNDIR/openvpn.pid" || break
+		sleep 1; i=$((i+1))
+	done
+	tail -3 "$RUNDIR/openvpn.log" 2>/dev/null >> "$LOG"
+	out_err "OpenVPN وصل نشد؛ لاگ را ببین"
+	return 1
+}
+
+# ---------- Xray ----------
+urldecode() { printf '%s' "$1" | awk 'BEGIN{for(i=0;i<256;i++)h[sprintf("%02x",i)]=sprintf("\%03o",i)} {gsub(/\+/," "); out=""; while(match($0,/%[0-9a-fA-F][0-9a-fA-F]/)){out=out substr($0,1,RSTART-1) h[tolower(substr($0,RSTART+1,2))]; $0=substr($0,RSTART+3)} printf "%s", out $0}' | { IFS= read -r l; printf '%b' "$l"; }; }
+b64d() { printf '%s' "$1" | tr '_-' '/+' | awk '{l=length($0)%4; if(l==2)$0=$0"=="; else if(l==3)$0=$0"="; print}' | base64 -d 2>/dev/null; }
+qparam() { # $1=query $2=name
+	printf '%s' "$1" | tr '&' '\n' | grep "^$2=" | head -1 | cut -d= -f2-
+}
+
+# builds outbound JSON into $OUTBOUND from share link in $1; returns 1 on bad link
+xray_outbound_from_link() {
+	link=$(printf '%s' "$1" | tr -d ' \r\n')
+	scheme=${link%%://*}; rest=${link#*://}
+	frag=${rest##*#}; [ "$frag" = "$rest" ] && frag=""
+	rest=${rest%%#*}
+	query=""; case "$rest" in *\?*) query=${rest#*\?}; rest=${rest%%\?*};; esac
+	userinfo=""; hostport="$rest"
+	case "$rest" in *@*) userinfo=${rest%@*}; hostport=${rest##*@};; esac
+	host=${hostport%:*}; port=${hostport##*:}
+	host=$(printf '%s' "$host" | sed 's/^\[//;s/\]$//')
+	sec=$(qparam "$query" security); net=$(qparam "$query" type)
+	[ -n "$net" ] || net=tcp
+	sni=$(qparam "$query" sni); [ -n "$sni" ] || sni=$(qparam "$query" peer)
+	path=$(urldecode "$(qparam "$query" path)"); [ -n "$path" ] || path="/"
+	whost=$(qparam "$query" host); flow=$(qparam "$query" flow)
+	stream=""
+	case "$net" in
+		ws) stream="\"network\":\"ws\",\"wsSettings\":{\"path\":\"$(json_escape "$path")\",\"headers\":{\"Host\":\"$(json_escape "${whost:-$sni}")\"}}" ;;
+		grpc) stream="\"network\":\"grpc\",\"grpcSettings\":{\"serviceName\":\"$(json_escape "$(qparam "$query" serviceName)")\"}" ;;
+		httpupgrade) stream="\"network\":\"httpupgrade\",\"httpupgradeSettings\":{\"path\":\"$(json_escape "$path")\",\"host\":\"$(json_escape "${whost:-$sni}")\"}" ;;
+		xhttp|splithttp) stream="\"network\":\"xhttp\",\"xhttpSettings\":{\"path\":\"$(json_escape "$path")\",\"host\":\"$(json_escape "${whost:-$sni}")\"}" ;;
+		*) stream="\"network\":\"tcp\"" ;;
+	esac
+	case "$sec" in
+		tls) stream="$stream,\"security\":\"tls\",\"tlsSettings\":{\"serverName\":\"$(json_escape "${sni:-$host}")\",\"allowInsecure\":false}" ;;
+		reality) stream="$stream,\"security\":\"reality\",\"realitySettings\":{\"serverName\":\"$(json_escape "${sni:-$host}")\",\"publicKey\":\"$(qparam "$query" pbk)\",\"shortId\":\"$(qparam "$query" sid)\",\"fingerprint\":\"$(qparam "$query" fp)\"}" ;;
+	esac
+	case "$scheme" in
+		vless)
+			[ -n "$userinfo" ] && [ -n "$host" ] && [ -n "$port" ] || return 1
+			OUTBOUND="{\"tag\":\"proxy\",\"protocol\":\"vless\",\"settings\":{\"vnext\":[{\"address\":\"$(json_escape "$host")\",\"port\":$port,\"users\":[{\"id\":\"$(json_escape "$userinfo")\",\"encryption\":\"none\"${flow:+,\"flow\":\"$flow\"}}]}]},\"streamSettings\":{$stream}}"
+			;;
+		trojan)
+			pass=$(urldecode "$userinfo")
+			[ -n "$pass" ] && [ -n "$host" ] || return 1
+			[ -n "$sec" ] || stream="$stream,\"security\":\"tls\",\"tlsSettings\":{\"serverName\":\"$(json_escape "${sni:-$host}")\"}"
+			OUTBOUND="{\"tag\":\"proxy\",\"protocol\":\"trojan\",\"settings\":{\"servers\":[{\"address\":\"$(json_escape "$host")\",\"port\":$port,\"password\":\"$(json_escape "$pass")\"}]},\"streamSettings\":{$stream}}"
+			;;
+		ss)
+			if [ -z "$userinfo" ]; then
+				dec=$(b64d "$hostport"); userinfo=${dec%@*}; hp=${dec##*@}; host=${hp%:*}; port=${hp##*:}
+			else
+				dec=$(b64d "$userinfo"); [ -n "$dec" ] && userinfo="$dec"
+			fi
+			method=${userinfo%%:*}; pass=${userinfo#*:}
+			[ -n "$method" ] && [ -n "$host" ] && [ -n "$port" ] || return 1
+			OUTBOUND="{\"tag\":\"proxy\",\"protocol\":\"shadowsocks\",\"settings\":{\"servers\":[{\"address\":\"$(json_escape "$host")\",\"port\":$port,\"method\":\"$(json_escape "$method")\",\"password\":\"$(json_escape "$pass")\"}]}}"
+			;;
+		hysteria2|hy2)
+			pass=$(urldecode "$userinfo")
+			obfs=$(qparam "$query" obfs); obfspw=$(urldecode "$(qparam "$query" obfs-password)")
+			insecure=$(qparam "$query" insecure)
+			[ -n "$host" ] && [ -n "$port" ] || return 1
+			udpmask=""
+			[ -n "$obfs" ] && udpmask=",\"udpmasks\":[{\"type\":\"salamander\",\"settings\":{\"password\":\"$(json_escape "$obfspw")\"}}]"
+			OUTBOUND="{\"tag\":\"proxy\",\"protocol\":\"hysteria\",\"settings\":{\"version\":2,\"address\":\"$(json_escape "$host")\",\"port\":$port},\"streamSettings\":{\"network\":\"hysteria\",\"hysteriaSettings\":{\"version\":2,\"auth\":\"$(json_escape "$pass")\"},\"security\":\"tls\",\"tlsSettings\":{\"serverName\":\"$(json_escape "${sni:-$host}")\",\"allowInsecure\":$([ "$insecure" = 1 ] && echo true || echo false)}$udpmask}}"
+			;;
+		vmess)
+			dec=$(b64d "$rest"); [ -n "$dec" ] || return 1
+			echo "$dec" > "$RUNDIR/vmess.json"
+			host=$(jsonfilter -i "$RUNDIR/vmess.json" -e '@.add'); port=$(jsonfilter -i "$RUNDIR/vmess.json" -e '@.port')
+			uid=$(jsonfilter -i "$RUNDIR/vmess.json" -e '@.id'); aid=$(jsonfilter -i "$RUNDIR/vmess.json" -e '@.aid')
+			net=$(jsonfilter -i "$RUNDIR/vmess.json" -e '@.net'); vtls=$(jsonfilter -i "$RUNDIR/vmess.json" -e '@.tls')
+			vsni=$(jsonfilter -i "$RUNDIR/vmess.json" -e '@.sni'); vpath=$(jsonfilter -i "$RUNDIR/vmess.json" -e '@.path')
+			vhost=$(jsonfilter -i "$RUNDIR/vmess.json" -e '@.host')
+			[ -n "$host" ] && [ -n "$uid" ] || return 1
+			stream="\"network\":\"${net:-tcp}\""
+			[ "$net" = ws ] && stream="$stream,\"wsSettings\":{\"path\":\"$(json_escape "${vpath:-/}")\",\"headers\":{\"Host\":\"$(json_escape "${vhost:-$vsni}")\"}}"
+			[ "$vtls" = tls ] && stream="$stream,\"security\":\"tls\",\"tlsSettings\":{\"serverName\":\"$(json_escape "${vsni:-$host}")\"}"
+			OUTBOUND="{\"tag\":\"proxy\",\"protocol\":\"vmess\",\"settings\":{\"vnext\":[{\"address\":\"$(json_escape "$host")\",\"port\":${port:-443},\"users\":[{\"id\":\"$(json_escape "$uid")\",\"alterId\":${aid:-0},\"security\":\"auto\"}]}]},\"streamSettings\":{$stream}}"
+			;;
+		*) return 1 ;;
+	esac
+	[ -n "$OUTBOUND" ]
+}
+
+connect_xray() {
+	[ -s "$CONFDIR/xray.txt" ] || { out_err "کانفیگ Xray ذخیره نشده"; return 1; }
+	raw=$(cat "$CONFDIR/xray.txt")
+	case "$(printf '%s' "$raw" | head -c 1)" in
+		'{')
+			echo "$raw" > "$RUNDIR/xray-user.json"
+			OUTBOUND=$(jsonfilter -i "$RUNDIR/xray-user.json" -e '@.outbounds[0]' 2>/dev/null)
+			[ -n "$OUTBOUND" ] || { out_err "در JSON خروجی (outbounds) پیدا نشد"; return 1; }
+			;;
+		*)
+			xray_outbound_from_link "$raw" || { out_err "لینک کانفیگ Xray خوانده نشد (vless/vmess/trojan/ss/hysteria2)"; return 1; }
+			;;
+	esac
+	cat > "$RUNDIR/narcic-lite-xray.json" <<EOF
+{"log":{"loglevel":"warning"},
+"inbounds":[
+ {"tag":"tproxy","port":12345,"listen":"127.0.0.1","protocol":"dokodemo-door","settings":{"network":"tcp,udp","followRedirect":true},"streamSettings":{"sockopt":{"tproxy":"tproxy"}}},
+ {"tag":"socks","port":10808,"listen":"127.0.0.1","protocol":"socks","settings":{"udp":true}},
+ {"tag":"dns-udp","port":5353,"listen":"127.0.0.1","protocol":"dokodemo-door","settings":{"address":"8.8.8.8","port":53,"network":"udp"}},
+ {"tag":"dns-tcp","port":5354,"listen":"127.0.0.1","protocol":"dokodemo-door","settings":{"address":"8.8.8.8","port":53,"network":"tcp"}}
+],
+"outbounds":[$OUTBOUND,{"tag":"direct","protocol":"freedom"}],
+"routing":{"rules":[
+ {"type":"field","inboundTag":["tproxy","socks","dns-udp","dns-tcp"],"outboundTag":"proxy"}
+]}}
+EOF
+	if ! xray run -test -c "$RUNDIR/narcic-lite-xray.json" > "$RUNDIR/xray-test.log" 2>&1; then
+		tail -3 "$RUNDIR/xray-test.log" >> "$LOG"
+		out_err "Xray کانفیگ را رد کرد؛ لاگ را ببین"; return 1
+	fi
+	xray run -c "$RUNDIR/narcic-lite-xray.json" > "$RUNDIR/xray.log" 2>&1 &
+	echo $! > "$RUNDIR/xray.pid"
+	i=0
+	while [ $i -lt 20 ]; do
+		if curl -s -o /dev/null -m 5 --socks5-hostname 127.0.0.1:10808 http://cp.cloudflare.com/generate_204; then
+			nft_xray || { out_err "قانون مسیریابی Xray اعمال نشد"; return 1; }
+			log_msg "Xray connected, LAN via tproxy"; return 0
+		fi
+		pid_alive "$RUNDIR/xray.pid" || break
+		sleep 1; i=$((i+1))
+	done
+	out_err "Xray بالا آمد ولی ترافیک از کانفیگ رد نشد"
+	return 1
+}
+
+# ---------- Tor ----------
+connect_tor() {
+	mkdir -p /var/lib/narcic-lite-tor
+	cat > "$RUNDIR/narcic-lite-torrc" <<EOF
+SocksPort 127.0.0.1:9050
+TransPort 127.0.0.1:9040
+DNSPort 127.0.0.1:5353
+DataDirectory /var/lib/narcic-lite-tor
+VirtualAddrNetworkIPv4 10.192.0.0/10
+AutomapHostsOnResolve 1
+Log notice file $RUNDIR/tor.log
+EOF
+	: > "$RUNDIR/tor.log"
+	tor -f "$RUNDIR/narcic-lite-torrc" --RunAsDaemon 1 --PidFile "$RUNDIR/tor.pid" >> "$LOG" 2>&1
+	i=0
+	while [ $i -lt 90 ]; do
+		if grep -q "Bootstrapped 100%" "$RUNDIR/tor.log" 2>/dev/null; then
+			if curl -s -o /dev/null -m 10 --socks5-hostname 127.0.0.1:9050 http://cp.cloudflare.com/generate_204; then
+				nft_tor || { out_err "قانون مسیریابی Tor اعمال نشد"; return 1; }
+				log_msg "Tor connected"; return 0
+			fi
+		fi
+		pid_alive "$RUNDIR/tor.pid" || break
+		sleep 2; i=$((i+2))
+	done
+	out_err "Tor وصل نشد (bootstrap کامل نشد)؛ لاگ را ببین"
+	return 1
+}
+
+# ---------- exit test ----------
+test_exit() {
+	engine=$(uci_get engine)
+	case "$engine" in
+		xray) proxy="--socks5-hostname 127.0.0.1:10808" ;;
+		tor) proxy="--socks5-hostname 127.0.0.1:9050" ;;
+		*) proxy="" ;;
+	esac
+	# shellcheck disable=SC2086
+	resp=$(curl -s -m 15 $proxy https://ipapi.co/json/ 2>/dev/null)
+	[ -n "$resp" ] || { out_err "تست خروجی جواب نداد"; return 1; }
+	echo "$resp" > "$RUNDIR/exit.json"
+	ip=$(jsonfilter -i "$RUNDIR/exit.json" -e '@.ip' 2>/dev/null)
+	cc=$(jsonfilter -i "$RUNDIR/exit.json" -e '@.country_code' 2>/dev/null)
+	country=$(jsonfilter -i "$RUNDIR/exit.json" -e '@.country_name' 2>/dev/null)
+	city=$(jsonfilter -i "$RUNDIR/exit.json" -e '@.city' 2>/dev/null)
+	printf '%s|%s|%s|%s\n' "$ip" "$cc" "$country" "$city" > "$RUNDIR/exit.txt"
+	printf '{"ok":true,"ip":"%s","cc":"%s","country":"%s","city":"%s"}\n' \
+		"$(json_escape "$ip")" "$(json_escape "$cc")" "$(json_escape "$country")" "$(json_escape "$city")"
+}
+
+status_json() {
+	engine=$(uci_get engine); enabled=$(uci_get enabled)
+	running=false
+	[ -n "$engine" ] && engine_running "$engine" && running=true
+	exit_ip=""; exit_cc=""; exit_country=""; exit_city=""
+	if [ -f "$RUNDIR/exit.txt" ]; then
+		IFS='|' read -r exit_ip exit_cc exit_country exit_city < "$RUNDIR/exit.txt"
+	fi
+	have_wg=false; [ -s "$CONFDIR/wireguard.conf" ] && have_wg=true
+	have_xray=false; [ -s "$CONFDIR/xray.txt" ] && have_xray=true
+	have_ovpn=false; [ -s "$CONFDIR/openvpn.ovpn" ] && have_ovpn=true
+	printf '{"ok":true,"version":"lite-1.0","engine":"%s","enabled":"%s","running":%s,"have_wireguard":%s,"have_xray":%s,"have_openvpn":%s,"exit_ip":"%s","exit_cc":"%s","exit_country":"%s","exit_city":"%s"}\n' \
+		"$(json_escape "$engine")" "$(json_escape "$enabled")" "$running" \
+		"$have_wg" "$have_xray" "$have_ovpn" \
+		"$(json_escape "$exit_ip")" "$(json_escape "$exit_cc")" \
+		"$(json_escape "$exit_country")" "$(json_escape "$exit_city")"
+}
+
+offload_set() { # $1 = 0|1 ; software flow offload only (no hw NAT on kirkwood)
+	uci -q set firewall.@defaults[0].flow_offloading="$1"
+	uci -q set firewall.@defaults[0].flow_offloading_hw='0'
+	uci -q commit firewall
+}
+
+do_connect() {
+	engine="$1"
+	case "$engine" in wireguard|xray|tor|openvpn) ;; *) out_err "موتور نامعتبر"; return 1;; esac
+	log_msg "connect $engine"
+	offload_set 0
+	stop_all
+	uci_set engine "$engine"
+	if "connect_$engine"; then
+		uci_set enabled 1
+		out_ok "متصل شد"
+	else
+		stop_all
+		offload_set 1
+		uci_set enabled 0
+		return 1
+	fi
+}
+
+do_disconnect() {
+	stop_all
+	offload_set 1
+	/etc/init.d/firewall reload >/dev/null 2>&1
+	uci_set enabled 0
+	log_msg "disconnected, normal internet restored"
+	out_ok "قطع شد؛ اینترنت عادی برگشت"
+}
+
+save_config() { # $1 engine; config in $UPLOAD
+	[ -s "$UPLOAD" ] || { out_err "کانفیگ خالی است"; return 1; }
+	case "$1" in
+		wireguard) dest="$CONFDIR/wireguard.conf" ;;
+		xray) dest="$CONFDIR/xray.txt" ;;
+		openvpn) dest="$CONFDIR/openvpn.ovpn" ;;
+		*) out_err "این موتور کانفیگ ندارد"; return 1 ;;
+	esac
+	cp "$UPLOAD" "$dest" && chmod 600 "$dest" && rm -f "$UPLOAD"
+	log_msg "saved $1 config"
+	out_ok "ذخیره شد"
+}
+
+case "$1" in
+	status) status_json ;;
+	connect) do_connect "$2" ;;
+	disconnect) do_disconnect ;;
+	save) save_config "$2" ;;
+	test-exit) test_exit ;;
+	log) tail -n 60 "$LOG" 2>/dev/null; tail -n 20 "$RUNDIR/xray.log" "$RUNDIR/tor.log" "$RUNDIR/openvpn.log" 2>/dev/null ;;
+	*) out_err "دستور نامعتبر"; exit 1 ;;
+esac

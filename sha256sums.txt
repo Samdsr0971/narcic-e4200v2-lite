@@ -1,0 +1,2 @@
+d8fd4e39e54c77858d39bc6c34b985a86ce434d1ff6eb6e4bb9c36a0f0a4a8bb  narcic-dongle-25.12.7-linksys_e4200-v2-squashfs-factory.bin
+b121fd3f5d5500b4eb2a8ca440b08152a34b999b577e6cca20e49b938f4a675a  narcic-dongle-25.12.7-linksys_e4200-v2-squashfs-sysupgrade.bin

@@ -1,0 +1,43 @@
+#!/bin/sh
+# Light anti-hang watchdog for E4200 V2 (128MB RAM). One small loop.
+LOG=/var/log/narcic-lite.log
+fails=0
+while true; do
+  sleep 30
+  # web panel must stay up
+  pidof uhttpd >/dev/null 2>&1 || /etc/init.d/uhttpd restart >/dev/null 2>&1
+  # cap logs so tmpfs never fills
+  for f in "$LOG" /var/log/narcic-lite/xray.log; do
+    [ -f "$f" ] && [ "$(wc -c < "$f" 2>/dev/null || echo 0)" -gt 65536 ] && \
+      { tail -c 32768 "$f" > "$f.tmp" 2>/dev/null && mv "$f.tmp" "$f"; }
+  done
+  # low memory: drop caches before OOM/hang
+  avail=$(awk '/MemAvailable/{print $2}' /proc/meminfo)
+  if [ -n "$avail" ] && [ "$avail" -lt 8192 ]; then
+    sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
+    echo "$(date '+%H:%M:%S') low-mem ${avail}kB caches dropped" >> "$LOG"
+  fi
+  # engine died while enabled: reconnect with backoff, max 3 tries then rest
+  enabled=$(uci -q get narcic_lite.main.enabled)
+  engine=$(uci -q get narcic_lite.main.engine)
+  if [ "$enabled" = 1 ] && [ -n "$engine" ]; then
+    running=0
+    case "$engine" in
+      wireguard) ip link show narcicwg >/dev/null 2>&1 && running=1;;
+      xray|tor|openvpn)
+        pid=$(cat "/var/run/narcic-lite/$engine.pid" 2>/dev/null)
+        [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && running=1;;
+    esac
+    if [ "$running" = 0 ]; then
+      fails=$((fails+1))
+      if [ "$fails" -le 3 ]; then
+        echo "$(date '+%H:%M:%S') watchdog reconnect $engine try $fails" >> "$LOG"
+        /usr/sbin/narcic-lite connect "$engine" >/dev/null 2>&1 && fails=0
+      else
+        sleep 300; fails=0
+      fi
+    else
+      fails=0
+    fi
+  fi
+done

@@ -1,0 +1,13 @@
+#!/bin/sh /etc/rc.common
+START=95
+STOP=10
+start() {
+	enabled=$(uci -q get narcic_lite.main.enabled)
+	engine=$(uci -q get narcic_lite.main.engine)
+	if [ "$enabled" = "1" ] && [ -n "$engine" ]; then
+		( sleep 5; /usr/sbin/narcic-lite connect "$engine" ) >/dev/null 2>&1 &
+	fi
+}
+stop() {
+	/usr/sbin/narcic-lite disconnect >/dev/null 2>&1
+}

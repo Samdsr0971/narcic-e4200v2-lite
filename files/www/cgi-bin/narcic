@@ -1,0 +1,141 @@
+#!/bin/sh
+# Narcic-only CGI (no LuCI/rpcd). LAN panel backend.
+CONFDIR=/etc/narcic-lite
+mkdir -p "$CONFDIR"; chmod 700 "$CONFDIR" 2>/dev/null
+[ -s "$CONFDIR/secret" ] || { head -c 32 /dev/urandom | md5sum | cut -d' ' -f1 > "$CONFDIR/secret"; chmod 600 "$CONFDIR/secret"; }
+
+qs() { echo "$QUERY_STRING" | tr '&' '\n' | sed -n "s/^$1=//p" | head -1; }
+action=$(qs action); engine=$(qs engine)
+body=$(cat)
+hash() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+token() { hash "$(cat "$CONFDIR/passhash" 2>/dev/null)$(cat "$CONFDIR/secret")"; }
+authed() {
+  [ -s "$CONFDIR/passhash" ] || return 0
+  case "; $HTTP_COOKIE" in *"; narcic=$(token)"*) return 0;; *) return 1;; esac
+}
+json() { printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n%s\n' "$1"; }
+
+case "$action" in
+  login)
+    if [ -s "$CONFDIR/passhash" ] && [ "$(hash "$body")" != "$(cat "$CONFDIR/passhash")" ]; then
+      json '{"ok":false,"error":"رمز اشتباه است"}'; exit 0
+    fi
+    printf 'Content-Type: application/json\r\nSet-Cookie: narcic=%s; Path=/; HttpOnly; SameSite=Strict\r\n\r\n{"ok":true}\n' "$(token)"; exit 0;;
+esac
+
+authed || { json '{"ok":false,"error":"login","need_login":true}'; exit 0; }
+
+case "$action" in
+  status)
+    st=$(/usr/sbin/narcic-lite status)
+    mem=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+    up=$(cut -d. -f1 /proc/uptime)
+    need=false; [ -s "$CONFDIR/passhash" ] || need=true
+    ssid=$(uci -q get wireless.@wifi-iface[0].ssid)
+    echo "$st" | sed "s/}\$/,\"mem_free_mb\":$mem,\"uptime_s\":$up,\"need_password\":$need,\"ssid\":\"$ssid\"}/" > /tmp/.narcic-status
+    printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n'; cat /tmp/.narcic-status;;
+  connect)    printf 'Content-Type: application/json\r\n\r\n'; /usr/sbin/narcic-lite connect "$engine";;
+  disconnect) printf 'Content-Type: application/json\r\n\r\n'; /usr/sbin/narcic-lite disconnect;;
+  test-exit)  printf 'Content-Type: application/json\r\n\r\n'; /usr/sbin/narcic-lite test-exit;;
+  save)
+    printf '%s' "$body" > /tmp/narcic-lite-upload
+    printf 'Content-Type: application/json\r\n\r\n'; /usr/sbin/narcic-lite save "$engine";;
+  log) printf 'Content-Type: text/plain; charset=utf-8\r\n\r\n'; /usr/sbin/narcic-lite log;;
+  setpass)
+    [ ${#body} -ge 6 ] || { json '{"ok":false,"error":"رمز حداقل ۶ حرف باشد"}'; exit 0; }
+    hash "$body" > "$CONFDIR/passhash"; chmod 600 "$CONFDIR/passhash"
+    printf '%s\n%s\n' "$body" "$body" | passwd root >/dev/null 2>&1
+    printf 'Content-Type: application/json\r\nSet-Cookie: narcic=%s; Path=/; HttpOnly; SameSite=Strict\r\n\r\n{"ok":true,"msg":"رمز ذخیره شد"}\n' "$(token)";;
+  wifi)
+    ssid=$(printf '%s' "$body" | sed -n 1p); key=$(printf '%s' "$body" | sed -n 2p)
+    [ -n "$ssid" ] || { json '{"ok":false,"error":"نام وای‌فای خالی است"}'; exit 0; }
+    for i in 0 1; do
+      uci -q set wireless.@wifi-device[$i].disabled=0
+      uci -q set wireless.@wifi-iface[$i].ssid="$ssid"
+      uci -q set wireless.@wifi-iface[$i].disabled=0
+      if [ -n "$key" ]; then
+        uci -q set wireless.@wifi-iface[$i].encryption='psk2'
+        uci -q set wireless.@wifi-iface[$i].key="$key"
+      else
+        uci -q set wireless.@wifi-iface[$i].encryption='none'
+        uci -q delete wireless.@wifi-iface[$i].key
+      fi
+    done
+    uci commit wireless; wifi reload >/dev/null 2>&1 &
+    json '{"ok":true,"msg":"وای‌فای ذخیره شد"}';;
+  wan)
+    proto=$(printf '%s' "$body" | sed -n 1p)
+    user=$(printf '%s' "$body" | sed -n 2p); pass=$(printf '%s' "$body" | sed -n 3p)
+    if [ "$proto" = pppoe ]; then
+      uci set network.wan.proto=pppoe; uci set network.wan.username="$user"; uci set network.wan.password="$pass"
+    else
+      uci set network.wan.proto=dhcp; uci -q delete network.wan.username; uci -q delete network.wan.password
+    fi
+    uci commit network; /etc/init.d/network reload >/dev/null 2>&1 &
+    json '{"ok":true,"msg":"اینترنت ذخیره شد"}';;
+
+  dongle)
+    devs=""; for d in /sys/bus/usb/devices/[0-9]*; do
+      [ -f "$d/idVendor" ] || continue
+      prod=$(cat "$d/product" 2>/dev/null); [ -n "$prod" ] || prod="USB $(cat $d/idVendor):$(cat $d/idProduct)"
+      devs="$devs$prod; "; done
+    nets=""; for n in /sys/class/net/*; do
+      case "$(readlink -f $n/device 2>/dev/null)" in *usb*) nets="$nets$(basename $n) ";; esac; done
+    stor=$(awk '$2 ~ /^\/mnt\//{printf "%s ",$2}' /proc/mounts)
+    wan="$(uci -q get network.wan.proto)/$(uci -q get network.wan.device)"
+    apn=$(uci -q get network.wan.apn)
+    esc() { printf '%s' "$1" | sed 's/\\/\\\\/g;s/"/\\"/g'; }
+    present=false; [ -n "$devs" ] && present=true
+    json "{\"ok\":true,\"present\":$present,\"devices\":\"$(esc "$devs")\",\"net\":\"$(esc "$nets")\",\"storage\":\"$(esc "$stor")\",\"wan\":\"$(esc "$wan")\",\"apn\":\"$(esc "$apn")\"}";;  
+  dongle-wan)
+    apn="$body"
+    if [ -e /dev/cdc-wdm0 ]; then
+      uci set network.wan.proto=qmi; uci set network.wan.device=/dev/cdc-wdm0
+      [ -n "$apn" ] && uci set network.wan.apn="$apn"
+    else
+      iface=""; for n in /sys/class/net/*; do
+        case "$(readlink -f $n/device 2>/dev/null)" in *usb*) iface=$(basename $n); break;; esac; done
+      [ -n "$iface" ] || { json '{"ok":false,"error":"دانگل شبکه‌ای دیده نمی‌شود؛ اول دانگل را وصل کن"}'; exit 0; }
+      uci set network.wan.proto=dhcp; uci set network.wan.device="$iface"
+      uci -q delete network.wan.apn
+    fi
+    uci -q delete network.wan.username; uci -q delete network.wan.password
+    uci commit network; ifup wan >/dev/null 2>&1 &
+    json '{"ok":true,"msg":"دانگل منبع اینترنت شد؛ وای‌فای و LAN از همان پخش می‌شوند"}';;
+
+  usb-flash)
+    info=""; present=false
+    for b in /sys/block/sd*; do [ -e "$b" ] || continue; present=true
+      sz=$(awk '{printf "%.1fGB",$1/2097152}' "$b/size" 2>/dev/null)
+      info="$info$(basename $b) $sz; "; done
+    mnt=$(awk '$2 ~ /^\/mnt\//{printf "%s ",$2}' /proc/mounts)
+    [ -n "$mnt" ] && info="$infoنصب‌شده: $mnt"
+    img=""; for f in /mnt/*/*.bin /mnt/*.bin; do [ -f "$f" ] && img="$img$(basename $f) "; done
+    [ -n "$img" ] && info="$info| فایل نصب: $img"
+    esc() { printf '%s' "$1" | sed 's/\\/\\\\/g;s/"/\\"/g'; }
+    json "{\"ok\":true,\"present\":$present,\"info\":\"$(esc "$info")\"}";;  
+  usb-extroot)
+    part=""; for d in /dev/sd*[0-9]; do
+      [ "$(blkid -o value -s TYPE $d 2>/dev/null)" = ext4 ] && { part=$d; break; }; done
+    [ -n "$part" ] || { json '{"ok":false,"error":"پارتیشن ext4 روی فلش نیست؛ فلش را ext4 فرمت کن بعد دوباره بزن"}'; exit 0; }
+    mkdir -p /mnt/extroot-tmp; mount "$part" /mnt/extroot-tmp 2>/dev/null || { json '{"ok":false,"error":"فلش باز نشد"}'; exit 0; }
+    cp -a /overlay/. /mnt/extroot-tmp/ 2>/dev/null; umount /mnt/extroot-tmp
+    uuid=$(blkid -o value -s UUID "$part")
+    uci -q delete fstab.extroot; uci set fstab.extroot=mount
+    uci set fstab.extroot.uuid="$uuid"; uci set fstab.extroot.target=/overlay; uci set fstab.extroot.enabled=1
+    uci commit fstab
+    json '{"ok":true,"msg":"حافظه اضافه تنظیم شد؛ دستگاه ری‌استارت می‌شود"}'; (sleep 2; reboot) >/dev/null 2>&1 &;;
+  usb-update)
+    img=""; for f in /mnt/*/*sysupgrade*.bin /mnt/*sysupgrade*.bin /mnt/*/*.bin /mnt/*.bin; do
+      [ -f "$f" ] && { img=$f; break; }; done
+    [ -n "$img" ] || { json '{"ok":false,"error":"فایل نصب .bin روی فلش پیدا نشد"}'; exit 0; }
+    if [ -f "$img.sha256" ]; then
+      want=$(awk '{print $1}' "$img.sha256"); got=$(sha256sum "$img" | awk '{print $1}')
+      [ "$want" = "$got" ] || { json '{"ok":false,"error":"checksum فایل فلش درست نیست؛ نصب نشد"}'; exit 0; }
+    fi
+    sysupgrade -T "$img" >/dev/null 2>&1 || { json '{"ok":false,"error":"این فایل برای این دستگاه نیست؛ نصب نشد"}'; exit 0; }
+    json '{"ok":true,"msg":"checksum درست است؛ در حال نصب از فلش"}'
+    (sleep 2; sysupgrade "$img") >/dev/null 2>&1 &;;
+  reboot) json '{"ok":true,"msg":"در حال ری‌استارت"}'; (sleep 1; reboot) >/dev/null 2>&1 &;;
+  *) json '{"ok":false,"error":"دستور نامعتبر"}';;
+esac

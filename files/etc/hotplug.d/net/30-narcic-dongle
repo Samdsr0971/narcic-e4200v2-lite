@@ -1,0 +1,15 @@
+#!/bin/sh
+# USB dongle becomes WAN automatically; Wi-Fi AP + LAN stay one br-lan.
+[ "$ACTION" = add ] || exit 0
+[ -n "$INTERFACE" ] || exit 0
+case "$(readlink -f /sys/class/net/$INTERFACE/device 2>/dev/null)" in *usb*) ;; *) exit 0;; esac
+cur=$(uci -q get network.wan.device)
+[ "$cur" = "$INTERFACE" ] && exit 0
+# only auto-take over if WAN is not already a working ethernet/pppoe setup
+proto=$(uci -q get network.wan.proto)
+[ "$proto" = pppoe ] && exit 0
+uci set network.wan.proto=dhcp
+uci set network.wan.device="$INTERFACE"
+uci -q delete network.wan.username; uci -q delete network.wan.password
+uci commit network
+ifup wan >/dev/null 2>&1 &
